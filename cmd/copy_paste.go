@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"github.com/urfave/cli/v2"
@@ -158,27 +157,11 @@ func execCopy(c *cli.Context) error {
 			return handleCopyError(c.App.ErrWriter, err)
 		}
 	} else {
-		mode := os.FileMode(0)
-		if stdin, ok := c.App.Reader.(*os.File); ok {
-			stat, err := stdin.Stat()
-			if err != nil {
-				return err
-			}
-			mode = stat.Mode()
-		}
-
-		var reader io.ReadCloser
-		if (mode & os.ModeCharDevice) == 0 {
-			var ok bool
-			reader, ok = c.App.Reader.(io.ReadCloser)
-			if !ok {
-				reader = io.NopCloser(c.App.Reader)
-			}
-		} else {
-			reader = createInteractiveReader(c.App.Reader, c.App.ErrWriter)
-		}
+		// Always use createInteractiveReader to handle both piped input and interactive Ctrl+D
+		reader := createInteractiveReader(c.App.Reader, c.App.ErrWriter)
 
 		fileInfo, err = pclient.Copy(reader, id, ttl, fileMode, stream)
+		reader.Close()
 		if err != nil {
 			return handleCopyError(c.App.ErrWriter, err)
 		}
@@ -207,16 +190,25 @@ func handleCopyError(errWriter io.Writer, err error) error {
 }
 
 func createInteractiveReader(reader io.Reader, errWriter io.Writer) io.ReadCloser {
-	fmt.Fprintln(errWriter, "(Reading from STDIN, use Ctrl-D will send)")
+	fmt.Fprintln(errWriter, "(Reading from STDIN, use Ctrl+D/Ctrl+Z to send, Ctrl-C to cancel)")
 	fmt.Fprintln(errWriter)
 
-	lines := make([]string, 0)
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text()+"\n")
+	content := make([]byte, 0)
+	buf := make([]byte, 1)
+	for {
+		n, err := reader.Read(buf)
+		if n > 0 {
+			// Ctrl+D (Unix) or Ctrl+Z (Windows) = EOF signal, stop reading
+			if buf[0] == 4 || buf[0] == 26 {
+				break
+			}
+			content = append(content, buf[:n]...)
+		}
+		if err != nil {
+			break
+		}
 	}
-	content := strings.Join(lines, "")
-	return io.NopCloser(strings.NewReader(content))
+	return io.NopCloser(strings.NewReader(string(content)))
 }
 
 func execPaste(c *cli.Context) error {

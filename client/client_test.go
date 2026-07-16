@@ -71,7 +71,9 @@ func TestClient_CopyFilesSuccess(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, f := range z.File {
-			switch f.Name {
+			// Normalize path separators for cross-platform comparison
+			normalizedName := filepath.ToSlash(f.Name)
+			switch normalizedName {
 			case "file1":
 				test.StrEquals(t, "file content 1", readZipEntryToString(t, f))
 			case "dir1/file2":
@@ -85,12 +87,12 @@ func TestClient_CopyFilesSuccess(t *testing.T) {
 	defer serv.Close()
 
 	tempDir := t.TempDir()
-	file1 := filepath.Join(tempDir, "/file1")
-	dir1 := filepath.Join(tempDir, "/dir1")
-	file2 := filepath.Join(dir1, "/file2")
-	os.Mkdir(dir1, 0700)
-	ioutil.WriteFile(file1, []byte("file content 1"), 0700)
-	ioutil.WriteFile(file2, []byte("file content 2"), 0700)
+	file1 := filepath.Join(tempDir, "file1")
+	dir1 := filepath.Join(tempDir, "dir1")
+	file2 := filepath.Join(dir1, "file2")
+	os.MkdirAll(dir1, 0700)
+	os.WriteFile(file1, []byte("file content 1"), 0700)
+	os.WriteFile(file2, []byte("file content 2"), 0700)
 
 	files := []string{file1, dir1}
 	if _, err := client.CopyFiles(files, "a-few-files", time.Hour, config.FileModeReadWrite, false); err != nil {

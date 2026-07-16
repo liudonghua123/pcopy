@@ -13,7 +13,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 var (
@@ -23,6 +25,132 @@ var (
 	sizeStrRegex                   = regexp.MustCompile(`(?i)^(\d+)([gmkb])?$`)
 )
 
+// ReadPassword reads a password from the terminal. It attempts to use term.ReadPassword
+// on Unix-like systems. On Windows (MSYS2, Cmd, PowerShell), it uses the native console API.
+func ReadPassword(in io.Reader) ([]byte, error) {
+	// Try term.ReadPassword first (works in real terminals)
+	if password, err := tryTermReadPassword(in); err == nil {
+		return password, nil
+	}
+
+	// On Windows, try native console API
+	if f, ok := in.(*os.File); ok {
+		if password, err := readPasswordWindows(f); err == nil {
+			return password, nil
+		}
+	}
+
+	// Fallback: Manual reading until newline
+	return readPasswordManual(in)
+}
+
+// tryTermReadPassword attempts to read password using golang.org/x/term
+func tryTermReadPassword(in io.Reader) ([]byte, error) {
+	if f, ok := in.(*os.File); ok {
+		stat, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if (stat.Mode() & os.ModeCharDevice) == os.ModeCharDevice {
+			return term.ReadPassword(int(f.Fd()))
+		}
+	}
+	return nil, errors.New("not a terminal")
+}
+
+// readPasswordWindows reads password using Windows console API
+func readPasswordWindows(f *os.File) ([]byte, error) {
+	// Check if stdin is a console
+	if !isWindowsConsole(f) {
+		return nil, errors.New("not a Windows console")
+	}
+
+	kernel32 := syscall.MustLoadDLL("kernel32.dll")
+	getConsoleMode, _ := kernel32.FindProc("GetConsoleMode")
+	setConsoleMode, _ := kernel32.FindProc("SetConsoleMode")
+	readConsoleW, _ := kernel32.FindProc("ReadConsoleW")
+	getStdHandle, _ := kernel32.FindProc("GetStdHandle")
+
+	const (
+		STD_INPUT_HANDLE  = ^uintptr(9) // -10 as unsigned
+		ENABLE_ECHO_INPUT = 0x0004
+		ENABLE_LINE_INPUT = 0x0002
+	)
+
+	stdHandle, _, _ := getStdHandle.Call(STD_INPUT_HANDLE)
+	if stdHandle == 0 {
+		return nil, errors.New("could not get stdin handle")
+	}
+
+	// Get current console mode
+	var originalMode uint32
+	getConsoleMode.Call(stdHandle, uintptr(unsafe.Pointer(&originalMode)))
+
+	// Disable echo and line input
+	newMode := originalMode &^ (ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT)
+	setConsoleMode.Call(stdHandle, uintptr(newMode))
+	defer setConsoleMode.Call(stdHandle, uintptr(originalMode))
+
+	// Read input (UTF-16)
+	var n uint32
+	buf := make([]uint16, 256)
+	readConsoleW.Call(stdHandle, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n)), 0)
+
+	// Convert UTF-16 to UTF-8 and strip trailing newline
+	result := make([]byte, 0, n)
+	for i := uint32(0); i < n; i++ {
+		if buf[i] == '\r' || buf[i] == '\n' {
+			break
+		}
+		// Simple ASCII conversion for common cases
+		if buf[i] < 0x80 {
+			result = append(result, byte(buf[i]))
+		}
+	}
+
+	return result, nil
+}
+
+// isWindowsConsole checks if the file is a Windows console
+func isWindowsConsole(f *os.File) bool {
+	kernel32 := syscall.MustLoadDLL("kernel32.dll")
+	getStdHandle, _ := kernel32.FindProc("GetStdHandle")
+	getConsoleMode, _ := kernel32.FindProc("GetConsoleMode")
+
+	var handle uintptr
+	if f == os.Stdin {
+		handle, _, _ = getStdHandle.Call(^uintptr(9)) // STD_INPUT_HANDLE = -10
+	} else {
+		handle = uintptr(f.Fd())
+	}
+
+	if handle == 0 {
+		return false
+	}
+
+	var mode uint32
+	ret, _, _ := getConsoleMode.Call(handle, uintptr(unsafe.Pointer(&mode)))
+	return ret != 0
+}
+
+// readPasswordManual reads password until newline (fallback for non-TTY input)
+func readPasswordManual(in io.Reader) ([]byte, error) {
+	password := make([]byte, 0)
+	buf := make([]byte, 1)
+	for {
+		_, err := in.Read(buf)
+		if err == io.EOF || buf[0] == '\n' || buf[0] == '\r' {
+			break
+		} else if err != nil {
+			return nil, err
+		} else if len(password) > 10240 {
+			return nil, errors.New("passwords this long are not supported")
+		}
+		password = append(password, buf[0])
+	}
+	return password, nil
+}
+
 // ExpandHome replaces "~" with the user's home directory
 func ExpandHome(path string) string {
 	return os.ExpandEnv(strings.ReplaceAll(path, "~", "$HOME"))
@@ -30,11 +158,42 @@ func ExpandHome(path string) string {
 
 // CollapseHome shortens a path that contains a user's home directory with "~"
 func CollapseHome(path string) string {
+	// Try HOME first (works on Unix and MSYS2/Git Bash)
 	home := os.Getenv("HOME")
+	if home == "" {
+		// On Windows, use USERPROFILE or HOMEPATH
+		home = os.Getenv("USERPROFILE")
+		if home == "" {
+			home = os.Getenv("HOMEPATH")
+		}
+	}
 	if home != "" && strings.HasPrefix(path, home) {
-		return fmt.Sprintf("~%s", strings.TrimPrefix(path, home))
+		return "~" + strings.TrimPrefix(path, home)
 	}
 	return path
+}
+
+// UserHomeDir returns the user's home directory in a cross-platform way
+func UserHomeDir() string {
+	home := os.Getenv("HOME")
+	if home != "" {
+		return home
+	}
+	// On Windows, try USERPROFILE first, then HOMEPATH
+	home = os.Getenv("USERPROFILE")
+	if home != "" {
+		return home
+	}
+	home = os.Getenv("HOMEPATH")
+	if home != "" {
+		// HOMEPATH is usually partial, need to combine with HOMEDRIVE
+		if drive := os.Getenv("HOMEDRIVE"); drive != "" {
+			return drive + home
+		}
+		return home
+	}
+	// Fallback
+	return ""
 }
 
 // BytesToHuman converts bytes to human readable format, e.g. 10 KB or 10.8 MB
@@ -152,42 +311,6 @@ func RandomStringWithCharset(length int, charset string) string {
 		b[i] = charset[random.Intn(len(charset))]
 	}
 	return string(b)
-}
-
-// ReadPassword will read a password from STDIN. If the terminal supports it, it will not print the
-// input characters to the screen. If not, it'll just read using normal readline semantics (useful for testing).
-func ReadPassword(in io.Reader) ([]byte, error) {
-	// If in is a file and a character device (a TTY), use term.ReadPassword
-	if f, ok := in.(*os.File); ok {
-		stat, err := f.Stat()
-		if err != nil {
-			return nil, err
-		}
-		if (stat.Mode() & os.ModeCharDevice) == os.ModeCharDevice {
-			password, err := term.ReadPassword(int(f.Fd())) // This is always going to be 0
-			if err != nil {
-				return nil, err
-			}
-			return password, nil
-		}
-	}
-
-	// Fallback: Manually read util \n if found, see #69 for details why this is so manual
-	password := make([]byte, 0)
-	buf := make([]byte, 1)
-	for {
-		_, err := in.Read(buf)
-		if err == io.EOF || buf[0] == '\n' {
-			break
-		} else if err != nil {
-			return nil, err
-		} else if len(password) > 10240 {
-			return nil, errors.New("passwords this long are not supported")
-		}
-		password = append(password, buf[0])
-	}
-
-	return password, nil
 }
 
 // commonPrefix determines the longest common prefix across a list of paths.

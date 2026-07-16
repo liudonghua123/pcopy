@@ -12,6 +12,8 @@ import (
 	"heckel.io/pcopy/util"
 	"io/ioutil"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -221,9 +223,29 @@ func printInstructions(c *cli.Context, configFile string, clipboard string, info
 	}
 
 	fmt.Fprintln(c.App.ErrWriter)
-	if _, err := os.Stat("/usr/bin/pcp"); err == nil {
+	// Check if pcp/ppaste shortcuts exist (Unix only)
+	if isUnixExecutable("pcp") || isUnixExecutable("/usr/bin/pcp") {
 		fmt.Fprintf(c.App.ErrWriter, "You may now use 'pcp%s' and 'ppaste%s'. See 'pcopy -h' for usage details.\n", clipboardPrefix, clipboardPrefix)
 	} else {
 		fmt.Fprintf(c.App.ErrWriter, "You may now use 'pcopy copy%s' and 'pcopy paste%s'. See 'pcopy -h' for usage details.\n", clipboardPrefix, clipboardPrefix)
 	}
+}
+
+// isUnixExecutable checks if a command exists in PATH (Unix/Linux/macOS only)
+func isUnixExecutable(name string) bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	// Try to find the executable in PATH
+	path := os.Getenv("PATH")
+	for _, dir := range strings.Split(path, ":") {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	// Also check direct path
+	if _, err := os.Stat(name); err == nil {
+		return true
+	}
+	return false
 }

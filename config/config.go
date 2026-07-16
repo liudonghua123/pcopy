@@ -10,9 +10,9 @@ import (
 	"heckel.io/pcopy/util"
 	"io"
 	"os"
-	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"text/template"
@@ -203,11 +203,31 @@ func getConfigDir() string {
 	if overrideConfigDir != "" {
 		return overrideConfigDir
 	}
-	u, _ := user.Current()
-	if u.Uid == "0" {
+
+	// Use cross-platform home directory detection
+	homeDir := util.UserHomeDir()
+	if homeDir == "" {
+		return util.ExpandHome(userConfigDir)
+	}
+
+	// Check if running as root/admin (Unix) or on a Unix system
+	if isUnixRoot() {
 		return systemConfigDir
 	}
-	return util.ExpandHome(userConfigDir)
+	return filepath.Join(homeDir, ".config", "pcopy")
+}
+
+// isUnixRoot checks if the current user is root on a Unix-like system
+func isUnixRoot() bool {
+	// On Windows, we never use system config dir
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	// Check if running as root using Geteuid
+	if os.Geteuid() == 0 {
+		return true
+	}
+	return false
 }
 
 func loadConfig(reader io.Reader) (*Config, error) {

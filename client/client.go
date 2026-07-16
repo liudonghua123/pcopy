@@ -174,24 +174,36 @@ func (c *Client) PasteFiles(dir string, id string) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmpFile.Name())
+	tmpFileName := tmpFile.Name()
 
-	f, err := os.OpenFile(tmpFile.Name(), os.O_RDWR|os.O_TRUNC, 0700)
+	f, err := os.OpenFile(tmpFileName, os.O_RDWR|os.O_TRUNC, 0700)
 	if err != nil {
+		tmpFile.Close()
+		os.Remove(tmpFileName)
 		return err
 	}
-	defer f.Close()
 
 	if err := c.Paste(f, id); err != nil {
+		f.Close()
+		tmpFile.Close()
+		os.Remove(tmpFileName)
 		return err
 	}
 	if err := f.Close(); err != nil {
+		tmpFile.Close()
+		os.Remove(tmpFileName)
 		return err
 	}
-	if err := util.ExtractZIP(tmpFile.Name(), dir); err != nil {
+	if err := tmpFile.Close(); err != nil {
+		os.Remove(tmpFileName)
 		return err
 	}
-	return nil
+	if err := util.ExtractZIP(tmpFileName, dir); err != nil {
+		os.Remove(tmpFileName)
+		return err
+	}
+	// Remove temp file after extraction is complete (Windows needs file closed)
+	return os.Remove(tmpFileName)
 }
 
 // FileInfo retrieves file metadata for the given file

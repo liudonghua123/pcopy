@@ -5,8 +5,6 @@ import (
 	_ "embed" // Required for go:embed instructions
 	"encoding/json"
 	"errors"
-	"fmt"
-	"golang.org/x/sys/unix"
 	"heckel.io/pcopy/config"
 	"heckel.io/pcopy/util"
 	"io"
@@ -14,18 +12,37 @@ import (
 	"io/ioutil"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
 	"time"
 )
 
+// isWritable checks if a directory is writable by attempting to create a temp file
+func isWritable(dir string) error {
+	testFile := dir + string(os.PathSeparator) + ".pcopy_write_test"
+	if err := os.WriteFile(testFile, []byte{}, 0600); err != nil {
+		return err
+	}
+	return os.Remove(testFile)
+}
+
+// mkfifo creates a named pipe (FIFO) file
+func mkfifo(name string, perm uint32) error {
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, os.FileMode(perm))
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 const (
 	// FileRegexPart defines the regex for a valid file ID. Note that this does not include start/end markers,
 	// as they can be different depending on the use case.
 	FileRegexPart = `(?i)([a-z0-9][-_.a-z0-9]{1,100})`
 
-	metaFileSuffix = ":meta"
+	metaFileSuffix = ".meta"
 )
 
 var (
@@ -70,7 +87,7 @@ func New(config *config.Config) (*Clipboard, error) {
 	if err := os.MkdirAll(config.ClipboardDir, 0700); err != nil {
 		return nil, errClipboardDirNotWritable
 	}
-	if unix.Access(config.ClipboardDir, unix.W_OK) != nil {
+	if err := isWritable(config.ClipboardDir); err != nil {
 		return nil, errClipboardDirNotWritable
 	}
 	return &Clipboard{
@@ -203,23 +220,30 @@ func (c *Clipboard) WriteFile(id string, meta *File, rc io.ReadCloser) error {
 	if err != nil {
 		return err
 	}
-	defer mf.Close()
 	if err := json.NewEncoder(mf).Encode(meta); err != nil {
+		mf.Close()
+		os.Remove(metafile)
+		return err
+	}
+	if err := mf.Close(); err != nil {
+		os.Remove(metafile)
 		return err
 	}
 
 	// Write actual file
 	f, err := os.OpenFile(file, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
+		os.Remove(metafile)
 		return err
 	}
-	defer f.Close()
 
 	fileSizeLimiter := util.NewLimiter(c.config.FileSizeLimit)
 	limitWriter := util.NewLimitWriter(f, fileSizeLimiter, c.sizeLimiter)
 
 	if _, err := io.Copy(limitWriter, rc); err != nil {
-		c.DeleteFile(id)
+		f.Close()
+		os.Remove(file)
+		os.Remove(metafile)
 		if pe, ok := err.(*fs.PathError); ok {
 			err = pe.Err
 		}
@@ -230,6 +254,11 @@ func (c *Clipboard) WriteFile(id string, meta *File, rc io.ReadCloser) error {
 			return ErrBrokenPipe
 		}
 		return err // most likely this is errLimitReached
+	}
+
+	if err := f.Close(); err != nil {
+		c.DeleteFile(id)
+		return err
 	}
 
 	if err := rc.Close(); err != nil {
@@ -246,7 +275,7 @@ func (c *Clipboard) MakePipe(id string) error {
 	if err != nil {
 		return err
 	}
-	return unix.Mkfifo(file, 0600)
+	return mkfifo(file, 0600)
 }
 
 // ReadFile reads the file content from the clipboard and writes it to w
@@ -269,7 +298,7 @@ func (c *Clipboard) getFilenames(id string) (string, string, error) {
 	if !c.isValidID(id) {
 		return "", "", ErrInvalidFileID
 	}
-	file := fmt.Sprintf("%s/%s", c.config.ClipboardDir, id)
+	file := filepath.Join(c.config.ClipboardDir, id)
 	return file, file + metaFileSuffix, nil
 }
 
